@@ -1,0 +1,139 @@
+--Set Role
+USE ROLE ACCOUNTADMIN;
+--- SEt Virtual Wareshouse
+USE WAREHOUSE COMPUTE_WH;
+--- CREATE DATABASE
+CREATE DATABASE IF NOT EXISTS Customer360;
+USE DATABASE Customer360;
+-- CREATE SCHEMAS
+CREATE SCHEMA IF NOT EXISTS RAW;
+CREATE SCHEMA IF NOT EXISTS ENHANCED;
+CREATE SCHEMA IF NOT EXISTS CURATED;
+---STEP 1: CREATE RAW TABLES
+CREATE 
+OR REPLACE TABLE RAW.crm_data(
+  customer_id STRING, first_name STRING, 
+  last_name STRING, email STRING, created_date DATE
+);
+CREATE 
+OR REPLACE TABLE RAW.pos_data(
+  transaction_id STRING, customer_id STRING, 
+  amount FLOAT, transaction_date DATE
+);
+CREATE 
+OR REPLACE TABLE RAW.clickstream_data (
+  session_id STRING, customer_id STRING, 
+  page STRING, event_time TIMESTAMP
+);
+--Step 2: Create M3 Stage in Raw SChema
+USE SCHEMA RAW;
+CREATE 
+OR REPLACE FILE FORMAT my_csv_format TYPE = 'CSV' FIELD_OPTIONALLY_ENCLOSED_BY = '"' SKIP_HEADER = 1 FIELD_DELIMITER = ',';
+CREATE 
+OR REPLACE STAGE m3_Stage FILE_FORMAT = my_csv_format;
+---COPY TABLE FROM M3_STAGE
+COPY INTO RAW.CRM_DATA 
+FROM 
+  @m3_Stage / crm_data.csv FILE_FORMAT = (FORMAT_NAME = my_csv_format);
+COPY INTO RAW.POS_DATA 
+FROM 
+  @m3_Stage / pos_data.csv FILE_FORMAT =(FORMAT_NAME = my_csv_format);
+COPY INTO RAW.CLICKSTREAM_DATA 
+FROM 
+  @m3_Stage / clickstream_data.csv FILE_FORMAT =(FORMAT_NAME = my_csv_format);
+--STEP 3: CREATE ENHANCED LAYER WITH TRANSFORMATIONS
+CREATE 
+OR REPLACE TABLE enhanced.customer_profile AS 
+SELECT 
+  c.customer_id, 
+  INITCAP(c.first_name) || ' ' || INITCAP(c.last_name) AS full_name, 
+  LOWER(c.email) AS email, 
+  c.created_date, 
+  COUNT(DISTINCT cs.session_id) AS total_sessions, 
+  COUNT(DISTINCT cs.page) AS unique_pages_visited, 
+  COUNT(DISTINCT p.transaction_id) AS total_transactions, 
+  SUM(p.amount) AS total_spent 
+FROM 
+  RAW.CRM_DATA c 
+  LEFT JOIN raw.clickstream_data cs On c.CUSTOMER_ID = cs.CUSTOMER_ID 
+  LEFT JOIN raw.pos_data p ON c.CUSTOMER_ID = p.CUSTOMER_ID 
+GROUP BY 
+  c.customer_id, 
+  c.first_name, 
+  c.last_name, 
+  c.email, 
+  c.created_date;
+---STEP 4: Create Final Table in Curated 
+CREATE 
+OR REPLACE TABLE CURATED.Customer_360 (
+  CUSTOMER_ID STRING PRIMARY KEY, FULL_NAME STRING, 
+  EMAIL STRING, CREATED_DATE DATE, TOTAL_SESSIONS INT, 
+  UNIQUE_PAGES_VISITED INT, TOTAL_TRANSACTIONS INT, 
+  TOTAL_SPENT FLOAT, LAST_UPDATED_TS TIMESTAMP
+);
+---- STEP 4: MERGE INTO CURATED TABLE (IDEMPOTENT LOAD)
+MERGE INTO CURATED.customer_360 tgt USING (
+  SELECT 
+    *, 
+    CURRENT_TIMESTAMP() AS LAST_UPDATED_TS 
+  FROM 
+    ENHANCED.CUSTOMER_PROFILE
+) src ON tgt.CUSTOMER_ID = src.CUSTOMER_ID WHEN MATCHED THEN 
+UPDATE 
+SET 
+  customer_id = src.CUSTOMER_ID, 
+  FULL_NAME = src.FULL_NAME, 
+  email = src.email, 
+  created_date = src.created_date, 
+  total_sessions = src.total_sessions, 
+  unique_pages_visited = src.unique_pages_visited, 
+  total_transactions = src.total_transactions, 
+  total_spent = src.total_spent, 
+  last_updated_ts = src.last_updated_ts WHEN NOT MATCHED THEN INSERT (
+    customer_id, full_name, email, created_date, 
+    total_sessions, unique_pages_visited, 
+    total_transactions, total_spent, 
+    last_updated_ts
+  ) 
+values 
+  (
+    src.customer_id, src.full_name, src.email, 
+    src.created_date, src.total_sessions, 
+    src.unique_pages_visited, src.total_transactions, 
+    src.total_spent, src.last_updated_ts
+  );
+--- STEP--6 AUTOMATE PIPLINE WITH TASK
+CREATE 
+OR REPLACE TASK etl_customer_360_hourly WAREHOUSE = COMPUTE_WH SCHEDULE = 'USING CRON 0 * * * * UTC' --Every hr
+AS MERGE INTO CURATED.customer_360 tgt USING (
+  SELECT 
+    *, 
+    CURRENT_TIMESTAMP() AS LAST_UPDATED_TS 
+  FROM 
+    ENHANCED.CUSTOMER_PROFILE
+) src ON tgt.CUSTOMER_ID = src.CUSTOMER_ID WHEN MATCHED THEN 
+UPDATE 
+SET 
+  customer_id = src.CUSTOMER_ID, 
+  FULL_NAME = src.FULL_NAME, 
+  email = src.email, 
+  created_date = src.created_date, 
+  total_sessions = src.total_sessions, 
+  unique_pages_visited = src.unique_pages_visited, 
+  total_transactions = src.total_transactions, 
+  total_spent = src.total_spent, 
+  last_updated_ts = src.last_updated_ts WHEN NOT MATCHED THEN INSERT (
+    customer_id, full_name, email, created_date, 
+    total_sessions, unique_pages_visited, 
+    total_transactions, total_spent, 
+    last_updated_ts
+  ) 
+values 
+  (
+    src.customer_id, src.full_name, src.email, 
+    src.created_date, src.total_sessions, 
+    src.unique_pages_visited, src.total_transactions, 
+    src.total_spent, src.last_updated_ts
+  );
+--ACTIVATE THE TASK
+ALTER TASK etl_customer_360_hourly RESUME;
